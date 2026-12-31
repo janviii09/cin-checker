@@ -1,0 +1,220 @@
+"""HTTP API. Run from the project root: uvicorn backend.main:app --reload"""
+
+import logging
+import os
+import re
+from datetime import date, datetime, timezone
+from uuid import uuid4
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from .models import (
+    ApiError,
+    BulkCheckRequest,
+    BulkCheckResponse,
+    CinCheckResponse,
+    CompanyRecord,
+    ErrorCode,
+    ErrorDetail,
+    ErrorEnvelope,
+    RegistryResult,
+    SourceFreshness,
+    ValidationResult,
+    Verdict,
+)
+from .registry import Registry, RegistryUnavailable, UnconfiguredRegistry
+from .validator import validate_cin
+
+logger = logging.getLogger(__name__)
+
+REQUEST_ID_HEADER = "X-Request-ID"
+# Client-supplied IDs reach our logs, so only accept short, plain ones.
+_SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+# Vite uses port 5173 and Create React App uses 3000.
+_DEV_ORIGINS = (
+    "http://localhost:5173,http://127.0.0.1:5173,"
+    "http://localhost:3000,http://127.0.0.1:3000"
+)
+
+_ERROR_CODES = {
+    404: ErrorCode.ROUTE_NOT_FOUND,
+    405: ErrorCode.METHOD_NOT_ALLOWED,
+    501: ErrorCode.NOT_IMPLEMENTED,
+}
+
+
+def _build_response(
+    checked: ValidationResult, verdict: Verdict, result: RegistryResult | None = None
+) -> CinCheckResponse:
+    return CinCheckResponse(
+        cin=checked.canonical,
+        verdict=verdict,
+        input_error=checked.input_error,
+        fields=checked.fields,
+        decoded=checked.decoded,
+        warnings=checked.warnings,
+        company=result.company if result else None,
+        source_freshness=result.freshness if result else None,
+    )
+
+
+async def _check_cin(raw: str, registry: Registry) -> CinCheckResponse:
+    checked = validate_cin(raw)
+    if not checked.valid:
+        return _build_response(checked, Verdict.INVALID_FORMAT)
+    try:
+        result = await registry.lookup(checked.canonical)
+    except RegistryUnavailable as exc:
+        logger.warning("registry lookup unavailable: %s", exc)
+        return _build_response(checked, Verdict.LOOKUP_UNAVAILABLE)
+    verdict = Verdict.FOUND if result.company else Verdict.NOT_FOUND
+    return _build_response(checked, verdict, result)
+
+
+def _openapi_examples() -> dict[str, dict]:
+    """Build the examples with the real code, so they cannot drift from it."""
+    good = validate_cin("U72200DL2019PTC123456")
+    bad = validate_cin("U72200DL2O19PTC123456")
+    freshness = SourceFreshness(
+        fetched_at=datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc), stale=False
+    )
+    company = CompanyRecord(
+        name="EXAMPLE PRIVATE LIMITED",
+        status="Active",
+        registration_date=date(2019, 4, 1),
+    )
+    found = RegistryResult(company=company, freshness=freshness)
+    missing = RegistryResult(company=None, freshness=freshness)
+    responses = {
+        "The format is wrong, so no lookup was made": _build_response(
+            bad, Verdict.INVALID_FORMAT
+        ),
+        "The registry has a record": _build_response(good, Verdict.FOUND, found),
+        "The registry snapshot has no record": _build_response(
+            good, Verdict.NOT_FOUND, missing
+        ),
+        "The format is right, but the registry did not answer": _build_response(
+            good, Verdict.LOOKUP_UNAVAILABLE
+        ),
+    }
+    return {
+        response.verdict.value: {
+            "summary": summary,
+            "value": response.model_dump(mode="json"),
+        }
+        for summary, response in responses.items()
+    }
+
+
+def _error_response(
+    request: Request,
+    status: int,
+    code: ErrorCode,
+    message: str,
+    details: list[ErrorDetail] | None = None,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    error = ApiError(
+        code=code,
+        message=message,
+        request_id=request.state.request_id,
+        details=details or [],
+    )
+    return JSONResponse(
+        ErrorEnvelope(error=error).model_dump(mode="json"), status, headers=headers
+    )
+
+
+async def _handle_http_error(
+    request: Request, exc: StarletteHTTPException
+) -> JSONResponse:
+    code = _ERROR_CODES.get(exc.status_code, ErrorCode.HTTP_ERROR)
+    return _error_response(
+        request, exc.status_code, code, str(exc.detail), headers=exc.headers
+    )
+
+
+async def _handle_invalid_request(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    details = [
+        ErrorDetail(location=".".join(map(str, e["loc"])), message=e["msg"])
+        for e in exc.errors()
+    ]
+    return _error_response(
+        request,
+        422,
+        ErrorCode.INVALID_REQUEST,
+        "The request is not valid. See details.",
+        details,
+    )
+
+
+async def _request_id_middleware(request: Request, call_next):
+    supplied = request.headers.get(REQUEST_ID_HEADER, "")
+    request_id = supplied if _SAFE_REQUEST_ID.fullmatch(supplied) else str(uuid4())
+    request.state.request_id = request_id
+    try:
+        response = await call_next(request)
+    except Exception:
+        # Handled here and not with an exception handler: Starlette runs a
+        # catch-all handler outside CORS, so browsers could not read the 500.
+        logger.exception("unhandled error, request_id=%s", request_id)
+        response = _error_response(
+            request, 500, ErrorCode.INTERNAL_ERROR, "Something went wrong on our side."
+        )
+    response.headers[REQUEST_ID_HEADER] = request_id
+    return response
+
+
+def create_app(registry: Registry | None = None) -> FastAPI:
+    registry = registry or UnconfiguredRegistry()
+    app = FastAPI(
+        title="CIN checker",
+        version="0.1.0",
+        responses={422: {"model": ErrorEnvelope}, 500: {"model": ErrorEnvelope}},
+    )
+
+    app.middleware("http")(_request_id_middleware)
+    # Added last so that it is outermost and covers every response.
+    origins = os.getenv("CORS_ORIGINS", _DEV_ORIGINS).split(",")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[o.strip() for o in origins if o.strip()],
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type", REQUEST_ID_HEADER],
+        expose_headers=[REQUEST_ID_HEADER],
+    )
+    app.add_exception_handler(StarletteHTTPException, _handle_http_error)
+    app.add_exception_handler(RequestValidationError, _handle_invalid_request)
+
+    # ":path" lets a CIN typed with a slash reach the validator, not a 404.
+    @app.get(
+        "/cin/{cin:path}",
+        summary="Check one CIN",
+        responses={
+            200: {"content": {"application/json": {"examples": _openapi_examples()}}}
+        },
+    )
+    async def check_cin(cin: str) -> CinCheckResponse:
+        """All four verdicts return 200, because the check itself succeeded."""
+        return await _check_cin(cin, registry)
+
+    @app.post(
+        "/cin/bulk",
+        summary="Check many CINs (not implemented yet)",
+        responses={501: {"model": ErrorEnvelope}},
+    )
+    async def check_bulk(body: BulkCheckRequest) -> BulkCheckResponse:
+        """The request is validated, but a valid one returns 501 for now."""
+        raise HTTPException(501, "Bulk checking is not implemented yet.")
+
+    return app
+
+
+app = create_app()
