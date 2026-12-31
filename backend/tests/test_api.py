@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.main import app, create_app
+from backend.main import create_app
 from backend.models import (
     BULK_LIMIT,
     CAVEAT,
@@ -13,7 +13,7 @@ from backend.models import (
     SourceFreshness,
     Verdict,
 )
-from backend.registry import RegistryUnavailable
+from backend.registry import RegistryUnavailable, UnconfiguredRegistry
 
 VALID = "U72200DL2019PTC123456"  # made up
 BAD_YEAR = "U72200DL2O19PTC123456"
@@ -49,7 +49,7 @@ def client_for(outcome):
 
 @pytest.fixture
 def client():
-    return TestClient(app)
+    return TestClient(create_app(UnconfiguredRegistry()))
 
 
 def assert_error(response, status, code):
@@ -120,7 +120,7 @@ def test_unavailable_still_returns_decoded_fields():
     assert "timed out" not in response.text
 
 
-def test_default_app_does_not_claim_not_found(client):
+def test_unconfigured_app_does_not_claim_not_found(client):
     assert client.get(f"/cin/{VALID}").json()["verdict"] == "LOOKUP_UNAVAILABLE"
 
 

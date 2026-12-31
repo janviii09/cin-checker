@@ -2,4 +2,5 @@ fastapi>=0.170
 httpx>=0.29
 pydantic>=2
 pytest>=8
+python-dotenv>=1
 uvicorn>=0.55

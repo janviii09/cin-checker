@@ -1,4 +1,7 @@
-"""HTTP API. Run from the project root: uvicorn backend.main:app --reload"""
+"""HTTP API. Run from the project root:
+
+uvicorn backend.main:app --reload --env-file .env
+"""
 
 import logging
 import os
@@ -26,7 +29,7 @@ from .models import (
     ValidationResult,
     Verdict,
 )
-from .registry import Registry, RegistryUnavailable, UnconfiguredRegistry
+from .registry import Registry, RegistryUnavailable, registry_from_env
 from .validator import validate_cin
 
 logger = logging.getLogger(__name__)
@@ -173,7 +176,7 @@ async def _request_id_middleware(request: Request, call_next):
 
 
 def create_app(registry: Registry | None = None) -> FastAPI:
-    registry = registry or UnconfiguredRegistry()
+    registry = registry or registry_from_env()
     app = FastAPI(
         title="CIN checker",
         version="0.1.0",
