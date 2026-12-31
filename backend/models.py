@@ -3,8 +3,9 @@
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
+from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 BULK_LIMIT = 100
 MAX_BODY_BYTES = 512 * 1024
@@ -127,8 +128,17 @@ class CinCheckResponse(BaseModel):
     caveat: str = CAVEAT
 
 
+def _encodable(text: str) -> str:
+    """JSON can hold half of a surrogate pair, which could not be sent back."""
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        raise ValueError("must be valid Unicode text") from None
+    return text
+
+
 class BulkCheckRequest(BaseModel):
-    cins: list[str] = Field(
+    cins: list[Annotated[str, AfterValidator(_encodable)]] = Field(
         min_length=1,
         max_length=BULK_LIMIT,
         examples=[["U72200DL2019PTC123456", "L72200MH1995PLC123456"]],

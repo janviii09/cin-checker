@@ -108,21 +108,28 @@ async function request<T>(
   signal: AbortSignal,
 ): Promise<T> {
   let requestId: string | null = null
+  let timedOut = false
+  // AbortSignal.any would be shorter, but iPhones before iOS 17.4 do not have it.
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  signal.addEventListener('abort', abort)
+  const timer = setTimeout(() => {
+    timedOut = true
+    abort()
+  }, timeoutMs)
   try {
-    const response = await fetch(API_URL + path, {
-      ...options,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
-    })
+    const response = await fetch(API_URL + path, { ...options, signal: controller.signal })
     requestId = response.headers.get('X-Request-ID')
     if (!response.ok) throw new CheckError('server', requestId)
     return await response.json()
   } catch (error) {
     if (signal.aborted || error instanceof CheckError) throw error
-    // Not `instanceof Error`: a DOMException may come from another realm.
-    const name = (error as Partial<Error> | undefined)?.name
-    if (name === 'TimeoutError') throw new CheckError('timeout')
+    if (timedOut) throw new CheckError('timeout')
     // The server answered, but not with JSON.
-    if (name === 'SyntaxError') throw new CheckError('server', requestId)
+    if (error instanceof SyntaxError) throw new CheckError('server', requestId)
     throw new CheckError('network')
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', abort)
   }
 }

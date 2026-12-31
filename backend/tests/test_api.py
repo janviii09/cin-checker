@@ -235,6 +235,16 @@ def test_bad_bulk_request(client, body):
     assert error["details"][0]["location"].startswith("body.cins")
 
 
+def test_text_that_cannot_be_encoded_is_refused(client):
+    response = client.post(
+        "/cin/bulk",
+        content=rb'{"cins": ["\ud800"]}',
+        headers={"Content-Type": "application/json"},
+    )
+    error = assert_error(response, 422, "INVALID_REQUEST")
+    assert "Unicode" in error["details"][0]["message"]
+
+
 def test_malformed_json(client):
     response = client.post(
         "/cin/bulk", content="{", headers={"Content-Type": "application/json"}
@@ -329,6 +339,26 @@ def test_built_frontend_is_served_next_to_the_api(tmp_path):
     assert "GET" in client.delete(f"/cin/{VALID}").headers["Allow"]
     assert_error(client.get("/nope"), 404, "ROUTE_NOT_FOUND")
     assert_error(client.get("/..%2f..%2fetc/passwd"), 404, "ROUTE_NOT_FOUND")
+
+
+def test_page_is_rechecked_and_its_versioned_files_are_cached(tmp_path):
+    (tmp_path / "index.html").write_text("page")
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets" / "index-abc.js").write_text("x" * 5000)
+    client = TestClient(create_app(FakeRegistry(FOUND), frontend=tmp_path))
+    page, script = client.get("/"), client.get("/assets/index-abc.js")
+    assert page.headers["Cache-Control"] == "no-cache"
+    assert "default-src 'self'" in page.headers["Content-Security-Policy"]
+    assert "immutable" in script.headers["Cache-Control"]
+    assert script.headers["Content-Encoding"] == "gzip"
+    # A missing file must not be remembered as missing.
+    assert client.get("/assets/old.js").headers["Cache-Control"] == "no-store"
+
+
+def test_api_answers_are_not_cached_or_sniffed(client):
+    headers = client.get(f"/cin/{VALID}").headers
+    assert headers["Cache-Control"] == "no-store"
+    assert headers["X-Content-Type-Options"] == "nosniff"
 
 
 def test_app_works_without_a_built_frontend(tmp_path):

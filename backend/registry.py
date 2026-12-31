@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import sqlite3
+from collections import deque
 from collections.abc import Callable
 from contextlib import closing, nullcontext
 from datetime import date, datetime, timedelta, timezone
@@ -29,6 +30,9 @@ DEFAULT_CACHE_PATH = "cin_cache.db"
 ATTEMPT_TIMEOUT_SECONDS = 4.0
 RETRY_DELAYS_SECONDS = (0.5, 1.0)  # so at most three attempts
 TOTAL_TIMEOUT_SECONDS = 10.0
+# For all visitors together, so that nobody can use up the API key's quota. It leaves
+# room for one full bulk request.
+MAX_CALLS_PER_MINUTE = 120
 BATCH_CONCURRENCY = 5
 BATCH_TIMEOUT_SECONDS = 30.0
 
@@ -38,7 +42,7 @@ class RegistryUnavailable(Exception):
 
 
 class RateLimited(RegistryUnavailable):
-    pass
+    """Further calls would fail too, so a batch should stop making them."""
 
 
 class Batch:
@@ -203,6 +207,7 @@ class DataGovRegistry:
         transport: httpx.AsyncBaseTransport | None = None,
         retry_delays: tuple[float, ...] = RETRY_DELAYS_SECONDS,
         total_timeout: float = TOTAL_TIMEOUT_SECONDS,
+        max_calls_per_minute: int = MAX_CALLS_PER_MINUTE,
         now: Callable[[], datetime] = _utc_now,
     ):
         self._api_key = api_key
@@ -213,6 +218,8 @@ class DataGovRegistry:
         self._retry_delays = retry_delays
         self._total_timeout = total_timeout
         self._now = now
+        self._max_calls = max_calls_per_minute
+        self._recent_calls: deque[datetime] = deque()
 
     async def lookup(self, cin: str, batch: Batch | None = None) -> RegistryResult:
         cached = await asyncio.to_thread(self._cache.get, cin)
@@ -257,6 +264,14 @@ class DataGovRegistry:
             fetched_at=self._now(),
         )
 
+    def _count_call(self) -> None:
+        now = self._now()
+        while self._recent_calls and now - self._recent_calls[0] >= timedelta(minutes=1):
+            self._recent_calls.popleft()
+        if len(self._recent_calls) >= self._max_calls:
+            raise RateLimited("our own limit on calls per minute was reached")
+        self._recent_calls.append(now)
+
     async def _request(self, cin: str) -> httpx.Response:
         params = {
             "api-key": self._api_key,
@@ -268,6 +283,7 @@ class DataGovRegistry:
             transport=self._transport, timeout=ATTEMPT_TIMEOUT_SECONDS
         ) as client:
             for delay in (*self._retry_delays, None):
+                self._count_call()
                 try:
                     response = await client.get(
                         API_URL + self._resource_id, params=params
@@ -301,6 +317,10 @@ def registry_from_env() -> Registry:
     api_key = os.getenv("DATAGOV_API_KEY", "").strip()
     resource_id = os.getenv("DATAGOV_RESOURCE_ID", "").strip()
     if not api_key or not resource_id:
+        logger.warning(
+            "DATAGOV_API_KEY or DATAGOV_RESOURCE_ID is not set, so every lookup will "
+            "be LOOKUP_UNAVAILABLE"
+        )
         return UnconfiguredRegistry()
     cache_path = os.getenv("CACHE_DB_PATH", "").strip() or DEFAULT_CACHE_PATH
     return DataGovRegistry(

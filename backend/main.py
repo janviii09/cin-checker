@@ -15,6 +15,7 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -52,6 +53,16 @@ _DEV_ORIGINS = (
     "http://localhost:5173,http://127.0.0.1:5173,"
     "http://localhost:3000,http://127.0.0.1:3000"
 )
+
+# The page loads only its own files. "data:" is for the icon and small inlined fonts.
+# Not sent with /docs, which loads its scripts from a CDN.
+_PAGE_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' data:; font-src 'self' data:; "
+        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    ),
+    "Referrer-Policy": "no-referrer",
+}
 
 _ERROR_CODES = {
     404: ErrorCode.ROUTE_NOT_FOUND,
@@ -231,6 +242,8 @@ async def _request_id_middleware(request: Request, call_next):
             request, 500, ErrorCode.INTERNAL_ERROR, "Something went wrong on our side."
         )
     response.headers[REQUEST_ID_HEADER] = request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 
@@ -245,6 +258,7 @@ def create_app(
     )
 
     app.add_middleware(_BodyLimitMiddleware)
+    app.add_middleware(GZipMiddleware)
     app.middleware("http")(_request_id_middleware)
     # Added last so that it is outermost and covers every response.
     origins = os.getenv("CORS_ORIGINS", _DEV_ORIGINS).split(",")
@@ -286,7 +300,16 @@ def create_app(
         # would also take wrong-method requests to the API and hide their 405.
         @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
         async def serve_frontend(request: Request) -> Response:
-            return await files.get_response(files.get_path(request.scope), request.scope)
+            path = files.get_path(request.scope)
+            response = await files.get_response(path, request.scope)
+            response.headers.update(_PAGE_HEADERS)
+            # Names in assets/ change with their content. The page itself must be
+            # checked every time, or it would ask for files of an older build.
+            is_asset = Path(path).parts[:1] == ("assets",)
+            response.headers["Cache-Control"] = (
+                "public, max-age=31536000, immutable" if is_asset else "no-cache"
+            )
+            return response
 
     return app
 

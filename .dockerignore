@@ -1,5 +1,5 @@
 .git
-.env
+**/.env
 *.db
 **/node_modules
 **/dist

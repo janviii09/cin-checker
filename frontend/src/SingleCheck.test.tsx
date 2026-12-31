@@ -221,7 +221,6 @@ it('clears an old result as soon as the CIN changes', async () => {
 
 it.each([
   ['the network fails', () => Promise.reject(new TypeError('Failed to fetch')), /Couldn’t reach/],
-  ['the request times out', () => Promise.reject(new DOMException('', 'TimeoutError')), /took too long/],
   ['the reply is not JSON', () => Promise.resolve(new Response('<html>')), /couldn’t complete/],
 ])('explains it when %s, and can check again', async (_, failure, title) => {
   fetchMock.mockImplementation(failure)
@@ -230,6 +229,28 @@ it.each([
   reply(checkOf({ company: COMPANY }))
   await user.click(screen.getByRole('button', { name: 'Check again' }))
   await resultHeading('TEST FIXTURE PRIVATE LIMITED')
+})
+
+it('gives up on a server that never answers', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true })
+  try {
+    fetchMock.mockImplementation(
+      (_, options) =>
+        new Promise((_, reject) => {
+          options!.signal!.addEventListener('abort', () => reject(new DOMException('', 'AbortError')))
+        }),
+    )
+    render(<SingleCheck />)
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    await user.type(screen.getByLabelText('CIN'), VALID)
+    await user.click(screen.getByRole('button', { name: 'Check CIN' }))
+    await vi.advanceTimersByTimeAsync(14_000)
+    expect(screen.queryByText(/took too long/)).toBeNull()
+    await vi.advanceTimersByTimeAsync(2_000)
+    await resultHeading(/took too long/)
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('shows the request ID for a server error', async () => {

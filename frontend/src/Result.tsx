@@ -94,7 +94,7 @@ function Company({ company }: { company: CompanyRecord }) {
   return (
     <dl className="company">
       <div>
-        <dt>Status in the register</dt>
+        <dt>Status</dt>
         <dd className={isInactive(company) ? 'inactive' : undefined}>{status ?? missing}</dd>
       </div>
       <div>

@@ -406,6 +406,39 @@ def test_rate_limit_stops_further_requests_in_the_batch(tmp_path, monkeypatch):
     assert len(app.requested) > first, "the next batch tries again"
 
 
+def test_calls_per_minute_are_capped_for_everyone_together(tmp_path):
+    requests = []
+    now = START
+
+    def upstream(request):
+        requests.append(request)
+        return payload(RECORD | {"CIN": request.url.params["filters[CIN]"]})
+
+    registry = DataGovRegistry(
+        API_KEY,
+        "test-resource",
+        CompanyCache(tmp_path / "cache.db"),
+        timedelta(hours=24),
+        transport=httpx.MockTransport(upstream),
+        max_calls_per_minute=4,
+        now=lambda: now,
+    )
+    client = TestClient(create_app(registry))
+
+    def verdict(cin):
+        return client.get(f"/cin/{cin}").json()["verdict"]
+
+    cins = bulk_cins(7)
+    results = client.post("/cin/bulk", json={"cins": cins[:6]}).json()["results"]
+    found = [r["cin"] for r in results if r["verdict"] == "FOUND"]
+    assert len(found) == 4
+    assert verdict(cins[6]) == "LOOKUP_UNAVAILABLE"
+    assert verdict(found[0]) == "FOUND", "cached answers do not count"
+    assert len(requests) == 4
+    now += timedelta(minutes=1)
+    assert verdict(cins[6]) == "FOUND"
+
+
 def test_api_key_is_never_logged_or_returned(app, caplog):
     caplog.set_level(logging.INFO)
     app.check()
@@ -436,9 +469,10 @@ def test_configured_from_env(env):
 
 @pytest.mark.parametrize("name", ["DATAGOV_API_KEY", "DATAGOV_RESOURCE_ID"])
 @pytest.mark.parametrize("value", [None, "  "])
-def test_missing_setting_means_unconfigured(env, name, value):
+def test_missing_setting_means_unconfigured(env, caplog, name, value):
     env.delenv(name) if value is None else env.setenv(name, value)
     assert isinstance(registry_from_env(), UnconfiguredRegistry)
+    assert "is not set" in caplog.text
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "a day"])
