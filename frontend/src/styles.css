@@ -71,6 +71,10 @@ header p {
   color: var(--ink-soft);
 }
 
+header .llp-note {
+  font-size: 1rem;
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;

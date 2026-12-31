@@ -12,6 +12,10 @@ export function App() {
           Every company registered in India has a Corporate Identification Number. See what one
           says, and look it up in the company register.
         </p>
+        <p className="llp-note">
+          Limited Liability Partnerships (LLPs) have an LLPIN instead of a CIN, so they can’t be
+          checked here.
+        </p>
       </header>
       <nav aria-label="What to check">
         <button type="button" aria-pressed={mode === 'one'} onClick={() => setMode('one')}>

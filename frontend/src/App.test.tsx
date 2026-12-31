@@ -58,6 +58,14 @@ async function checkFile(text = CSV) {
   return user
 }
 
+it('says up front, in both modes, that LLPs cannot be checked', async () => {
+  const user = userEvent.setup()
+  render(<App />)
+  expect(screen.getByText(/LLPs\) have an LLPIN instead of a CIN/)).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: 'CSV file' }))
+  expect(screen.getByText(/LLPs\) have an LLPIN instead of a CIN/)).toBeTruthy()
+})
+
 it('checks a file and shows the counts and a row for each CIN', async () => {
   fetchMock.mockImplementation(async () => Response.json(bulkOf(RESULTS)))
   await checkFile()

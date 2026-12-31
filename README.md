@@ -88,6 +88,7 @@ host, the cache is lost whenever the service restarts.
 
 - 100 rows and 256 KB per CSV file, and 512 KB per request.
 - 120 calls to data.gov.in per minute, for all visitors together.
+- Companies only. LLPs have an LLPIN instead of a CIN.
 - The state and company-class codes come from a secondary source. Unknown codes give a
   warning, not an error.
 
