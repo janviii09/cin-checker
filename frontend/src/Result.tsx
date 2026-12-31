@@ -1,11 +1,30 @@
 import type { CheckError, CinCheck, CompanyRecord, SourceFreshness, Verdict } from './api'
 import { formatDate, formatMoment, formatRupees } from './format'
 
-const BADGES: Record<Verdict, string> = {
+const VERDICT_NAMES: Record<Verdict, string> = {
   FOUND: 'Found',
   NOT_FOUND: 'Not found',
   INVALID_FORMAT: 'Invalid format',
   LOOKUP_UNAVAILABLE: 'Lookup unavailable',
+}
+
+export function Badge({ verdict }: { verdict: Verdict }) {
+  return (
+    <span className="badge" data-verdict={verdict}>
+      {VERDICT_NAMES[verdict]}
+    </span>
+  )
+}
+
+/** What is wrong with the input, or an empty list if its format is valid. */
+export function problemsOf(result: CinCheck): string[] {
+  if (result.input_error) return [result.input_error.message]
+  return result.fields.flatMap((f) => (f.status === 'error' && f.message ? [f.message] : []))
+}
+
+/** The source's statuses vary, so anything other than "Active" counts. */
+export function isInactive(company: CompanyRecord): boolean {
+  return company.status !== null && company.status.toLowerCase() !== 'active'
 }
 
 export function headline(result: CinCheck): string {
@@ -24,9 +43,7 @@ export function headline(result: CinCheck): string {
 export function Result({ result, onRetry }: { result: CinCheck; onRetry: () => void }) {
   return (
     <section className="result" aria-labelledby="result-title">
-      <p className="badge" data-verdict={result.verdict}>
-        {BADGES[result.verdict]}
-      </p>
+      <Badge verdict={result.verdict} />
       <h2 id="result-title">{headline(result)}</h2>
       <Explanation result={result} onRetry={onRetry} />
       {result.warnings.length > 0 && (
@@ -51,17 +68,14 @@ function Explanation({ result, onRetry }: { result: CinCheck; onRetry: () => voi
       return null
     case 'NOT_FOUND':
       return <p>Check it against the company’s documents. If it matches, search for it on mca.gov.in.</p>
-    case 'INVALID_FORMAT': {
-      const errors = result.fields.filter((f) => f.status === 'error').map((f) => f.message)
-      const problems = result.input_error ? [result.input_error.message] : errors
+    case 'INVALID_FORMAT':
       return (
         <ul className="problems">
-          {problems.map((problem) => (
+          {problemsOf(result).map((problem) => (
             <li key={problem}>{problem}</li>
           ))}
         </ul>
       )
-    }
     case 'LOOKUP_UNAVAILABLE':
       return (
         <>
@@ -77,12 +91,11 @@ function Explanation({ result, onRetry }: { result: CinCheck; onRetry: () => voi
 function Company({ company }: { company: CompanyRecord }) {
   const missing = <span className="missing">Not given by the source</span>
   const { status, registration_date, registered_address, authorized_capital, paid_up_capital } = company
-  const inactive = status !== null && status.toLowerCase() !== 'active'
   return (
     <dl className="company">
       <div>
         <dt>Status in the register</dt>
-        <dd className={inactive ? 'inactive' : undefined}>{status ?? missing}</dd>
+        <dd className={isInactive(company) ? 'inactive' : undefined}>{status ?? missing}</dd>
       </div>
       <div>
         <dt>Registered on</dt>
@@ -128,7 +141,7 @@ const FAILURES = {
   },
   server: {
     title: 'The server couldn’t complete the check',
-    advice: 'This is a problem on the server, not with your CIN.',
+    advice: 'This is a problem on the server, not with what you entered.',
   },
 }
 

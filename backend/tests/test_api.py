@@ -7,6 +7,7 @@ from backend.main import create_app
 from backend.models import (
     BULK_LIMIT,
     CAVEAT,
+    MAX_BODY_BYTES,
     CinCheckResponse,
     CompanyRecord,
     RegistryResult,
@@ -35,7 +36,7 @@ class FakeRegistry:
         self.outcome = outcome
         self.calls = []
 
-    async def lookup(self, cin):
+    async def lookup(self, cin, batch=None):
         self.calls.append(cin)
         if isinstance(self.outcome, Exception):
             raise self.outcome
@@ -144,9 +145,84 @@ def test_every_verdict_has_the_same_keys_and_caveat(outcome):
 # Bulk
 
 
-def test_valid_bulk_request_is_not_implemented(client):
+class RegistryByState:
+    """Answers by state code, so that one batch can hold every outcome."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def lookup(self, cin, batch=None):
+        self.calls.append(cin)
+        match cin[6:8]:
+            case "DL":
+                return FOUND
+            case "MH":
+                return MISSING
+            case "KA":
+                raise RegistryUnavailable("timed out")
+            case _:
+                raise RuntimeError("secret detail")
+
+
+def test_bulk_returns_every_verdict_in_order_with_counts():
+    registry = RegistryByState()
+    client = TestClient(create_app(registry))
+    cins = [
+        "U72200KA2019PTC123456",
+        VALID,
+        BAD_YEAR,
+        f" {VALID.lower()} ",
+        "",
+        "U72200MH2019PTC123456",
+        "U72200GJ2019PTC123456",
+    ]
+    response = client.post("/cin/bulk", json={"cins": cins})
+    body = response.json()
+    assert response.status_code == 200
+    assert body["summary"] == {
+        "total": 7,
+        "found": 2,
+        "not_found": 1,
+        "invalid_format": 2,
+        "lookup_unavailable": 2,
+    }
+    assert [r["cin"] for r in body["results"]] == [c.strip().upper() for c in cins]
+    assert [r["verdict"] for r in body["results"]] == [
+        "LOOKUP_UNAVAILABLE",
+        "FOUND",
+        "INVALID_FORMAT",
+        "FOUND",
+        "INVALID_FORMAT",
+        "NOT_FOUND",
+        "LOOKUP_UNAVAILABLE",
+    ]
+    assert body["results"][0]["decoded"]["state_name"] == "Karnataka"
+    assert "secret detail" not in response.text
+    assert registry.calls.count(VALID) == 1, "duplicates are looked up once"
+    assert len(registry.calls) == 4
+
+
+def test_bulk_rows_match_single_checks():
+    client, _ = client_for(FOUND)
+    (row,) = client.post("/cin/bulk", json={"cins": [VALID]}).json()["results"]
+    assert row == client.get(f"/cin/{VALID}").json()
+
+
+def test_bulk_accepts_exactly_the_row_limit(client):
     response = client.post("/cin/bulk", json={"cins": [VALID] * BULK_LIMIT})
-    assert_error(response, 501, "NOT_IMPLEMENTED")
+    assert response.json()["summary"]["total"] == BULK_LIMIT
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_oversized_body_is_refused(client, chunked):
+    # Two chunks and no Content-Length, or one body with it.
+    half = b" " * (MAX_BODY_BYTES // 2 + 1)
+    content = iter([half, half]) if chunked else half + half
+    response = client.post(
+        "/cin/bulk", content=content, headers={"Content-Type": "application/json"}
+    )
+    error = assert_error(response, 413, "PAYLOAD_TOO_LARGE")
+    assert "512 KB" in error["message"]
 
 
 @pytest.mark.parametrize(
@@ -255,7 +331,7 @@ def test_openapi_has_a_valid_example_for_each_verdict(client):
 def test_openapi_documents_the_error_envelope(client):
     paths = client.get("/openapi.json").json()["paths"]
     responses = paths["/cin/bulk"]["post"]["responses"]
-    assert responses.keys() == {"200", "422", "500", "501"}
-    for status in ("422", "500", "501"):
+    assert responses.keys() == {"200", "413", "422", "500"}
+    for status in ("413", "422", "500"):
         schema = responses[status]["content"]["application/json"]["schema"]
         assert schema["$ref"].endswith("/ErrorEnvelope")

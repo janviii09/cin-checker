@@ -55,6 +55,20 @@ export interface CinCheck {
   caveat: string
 }
 
+export interface BulkSummary {
+  total: number
+  found: number
+  not_found: number
+  invalid_format: number
+  lookup_unavailable: number
+}
+
+export interface BulkCheck {
+  summary: BulkSummary
+  /** One per CIN sent, in the same order. */
+  results: CinCheck[]
+}
+
 export class CheckError extends Error {
   constructor(
     readonly kind: 'network' | 'timeout' | 'server',
@@ -66,15 +80,36 @@ export class CheckError extends Error {
 
 const API_URL = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '')
 
-// The backend gives up on the registry after 10 seconds, so allow a little more.
-const TIMEOUT_MS = 15_000
+// The backend gives up after 10 seconds for one CIN and 30 for a file, so allow a
+// little more than that.
+const SINGLE_TIMEOUT_MS = 15_000
+const BULK_TIMEOUT_MS = 40_000
+
+export function checkCin(cin: string, signal: AbortSignal): Promise<CinCheck> {
+  return request(`/cin/${encodeURIComponent(cin)}`, {}, SINGLE_TIMEOUT_MS, signal)
+}
+
+export function checkMany(cins: string[], signal: AbortSignal): Promise<BulkCheck> {
+  const options = {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cins }),
+  }
+  return request('/cin/bulk', options, BULK_TIMEOUT_MS, signal)
+}
 
 /** Throws CheckError, or the abort reason if `signal` was aborted. */
-export async function checkCin(cin: string, signal: AbortSignal): Promise<CinCheck> {
+async function request<T>(
+  path: string,
+  options: RequestInit,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<T> {
   let requestId: string | null = null
   try {
-    const response = await fetch(`${API_URL}/cin/${encodeURIComponent(cin)}`, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+    const response = await fetch(API_URL + path, {
+      ...options,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
     })
     requestId = response.headers.get('X-Request-ID')
     if (!response.ok) throw new CheckError('server', requestId)

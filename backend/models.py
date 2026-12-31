@@ -7,6 +7,7 @@ from enum import StrEnum
 from pydantic import BaseModel, Field
 
 BULK_LIMIT = 100
+MAX_BODY_BYTES = 512 * 1024
 
 CAVEAT = (
     "A correctly formed CIN does not prove that a company is genuine. A CIN "
@@ -134,7 +135,16 @@ class BulkCheckRequest(BaseModel):
     )
 
 
+class BulkSummary(BaseModel):
+    total: int
+    found: int
+    not_found: int
+    invalid_format: int
+    lookup_unavailable: int
+
+
 class BulkCheckResponse(BaseModel):
+    summary: BulkSummary
     results: list[CinCheckResponse] = Field(
         description="One result per input, in the same order, duplicates included."
     )
@@ -145,7 +155,7 @@ class ErrorCode(StrEnum):
     # Not "NOT_FOUND", which is a verdict about a CIN.
     ROUTE_NOT_FOUND = "ROUTE_NOT_FOUND"
     METHOD_NOT_ALLOWED = "METHOD_NOT_ALLOWED"
-    NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
+    PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE"
     HTTP_ERROR = "HTTP_ERROR"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 

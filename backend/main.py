@@ -3,9 +3,11 @@
 uvicorn backend.main:app --reload --env-file .env
 """
 
+import asyncio
 import logging
 import os
 import re
+from collections import Counter
 from datetime import date, datetime, timezone
 from uuid import uuid4
 
@@ -14,11 +16,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .models import (
+    MAX_BODY_BYTES,
     ApiError,
     BulkCheckRequest,
     BulkCheckResponse,
+    BulkSummary,
     CinCheckResponse,
     CompanyRecord,
     ErrorCode,
@@ -29,8 +34,8 @@ from .models import (
     ValidationResult,
     Verdict,
 )
-from .registry import Registry, RegistryUnavailable, registry_from_env
-from .validator import validate_cin
+from .registry import Batch, Registry, RegistryUnavailable, registry_from_env
+from .validator import canonicalize, validate_cin
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +52,7 @@ _DEV_ORIGINS = (
 _ERROR_CODES = {
     404: ErrorCode.ROUTE_NOT_FOUND,
     405: ErrorCode.METHOD_NOT_ALLOWED,
-    501: ErrorCode.NOT_IMPLEMENTED,
+    413: ErrorCode.PAYLOAD_TOO_LARGE,
 }
 
 
@@ -66,17 +71,45 @@ def _build_response(
     )
 
 
-async def _check_cin(raw: str, registry: Registry) -> CinCheckResponse:
+async def _check_cin(
+    raw: str, registry: Registry, batch: Batch | None = None
+) -> CinCheckResponse:
     checked = validate_cin(raw)
     if not checked.valid:
         return _build_response(checked, Verdict.INVALID_FORMAT)
     try:
-        result = await registry.lookup(checked.canonical)
+        result = await registry.lookup(checked.canonical, batch)
     except RegistryUnavailable as exc:
         logger.warning("registry lookup unavailable: %s", exc)
         return _build_response(checked, Verdict.LOOKUP_UNAVAILABLE)
     verdict = Verdict.FOUND if result.company else Verdict.NOT_FOUND
     return _build_response(checked, verdict, result)
+
+
+async def _check_many(raws: list[str], registry: Registry) -> BulkCheckResponse:
+    batch = Batch()
+
+    async def check(cin: str) -> CinCheckResponse:
+        try:
+            return await _check_cin(cin, registry, batch)
+        except Exception:
+            # One row hitting a bug must not lose the results of the others.
+            logger.exception("a bulk row failed")
+            return _build_response(validate_cin(cin), Verdict.LOOKUP_UNAVAILABLE)
+
+    cins = [canonicalize(raw) for raw in raws]
+    unique = list(dict.fromkeys(cins))
+    checked = dict(zip(unique, await asyncio.gather(*map(check, unique))))
+    results = [checked[cin] for cin in cins]
+    counts = Counter(result.verdict for result in results)
+    summary = BulkSummary(
+        total=len(results),
+        found=counts[Verdict.FOUND],
+        not_found=counts[Verdict.NOT_FOUND],
+        invalid_format=counts[Verdict.INVALID_FORMAT],
+        lookup_unavailable=counts[Verdict.LOOKUP_UNAVAILABLE],
+    )
+    return BulkCheckResponse(summary=summary, results=results)
 
 
 def _openapi_examples() -> dict[str, dict]:
@@ -158,6 +191,28 @@ async def _handle_invalid_request(
     )
 
 
+class _BodyLimitMiddleware:
+    """Counts the bytes that arrive, as Content-Length can be absent or wrong."""
+
+    def __init__(self, app: ASGIApp):
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        received = 0
+
+        async def limited_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > MAX_BODY_BYTES:
+                raise HTTPException(
+                    413, f"The request is larger than {MAX_BODY_BYTES // 1024} KB."
+                )
+            return message
+
+        await self._app(scope, limited_receive, send)
+
+
 async def _request_id_middleware(request: Request, call_next):
     supplied = request.headers.get(REQUEST_ID_HEADER, "")
     request_id = supplied if _SAFE_REQUEST_ID.fullmatch(supplied) else str(uuid4())
@@ -183,6 +238,7 @@ def create_app(registry: Registry | None = None) -> FastAPI:
         responses={422: {"model": ErrorEnvelope}, 500: {"model": ErrorEnvelope}},
     )
 
+    app.add_middleware(_BodyLimitMiddleware)
     app.middleware("http")(_request_id_middleware)
     # Added last so that it is outermost and covers every response.
     origins = os.getenv("CORS_ORIGINS", _DEV_ORIGINS).split(",")
@@ -210,12 +266,12 @@ def create_app(registry: Registry | None = None) -> FastAPI:
 
     @app.post(
         "/cin/bulk",
-        summary="Check many CINs (not implemented yet)",
-        responses={501: {"model": ErrorEnvelope}},
+        summary="Check many CINs",
+        responses={413: {"model": ErrorEnvelope}},
     )
     async def check_bulk(body: BulkCheckRequest) -> BulkCheckResponse:
-        """The request is validated, but a valid one returns 501 for now."""
-        raise HTTPException(501, "Bulk checking is not implemented yet.")
+        """Slow or failed lookups become LOOKUP_UNAVAILABLE rows, not errors."""
+        return await _check_many(body.cins, registry)
 
     return app
 

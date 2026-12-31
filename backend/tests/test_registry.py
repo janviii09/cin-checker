@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from backend.main import create_app
 from backend.registry import (
+    Batch,
     CompanyCache,
     DataGovRegistry,
     UnconfiguredRegistry,
@@ -293,6 +295,115 @@ def test_total_time_is_bounded(tmp_path):
     )
     body = TestClient(create_app(registry)).get(f"/cin/{CIN}").json()
     assert body["verdict"] == "LOOKUP_UNAVAILABLE"
+
+
+# Bulk
+
+
+def bulk_cins(count):
+    return [f"U72200DL2019PTC{i:06}" for i in range(count)]
+
+
+class BulkHarness:
+    """`handler(cin)` plays data.gov.in and may be slow."""
+
+    def __init__(self, tmp_path, monkeypatch, handler, *, timeout=30.0):
+        self.running = self.peak = 0
+        self.requested = []
+        self.now = START
+
+        async def upstream(request):
+            cin = request.url.params["filters[CIN]"]
+            self.requested.append(cin)
+            self.running += 1
+            self.peak = max(self.peak, self.running)
+            try:
+                return await handler(cin)
+            finally:
+                self.running -= 1
+
+        monkeypatch.setattr(
+            "backend.main.Batch", lambda: Batch(concurrency=3, timeout=timeout)
+        )
+        registry = DataGovRegistry(
+            API_KEY,
+            "test-resource",
+            CompanyCache(tmp_path / "cache.db"),
+            timedelta(hours=24),
+            transport=httpx.MockTransport(upstream),
+            retry_delays=(0, 0),
+            now=lambda: self.now,
+        )
+        self.client = TestClient(create_app(registry))
+
+    def check(self, cins):
+        response = self.client.post("/cin/bulk", json={"cins": cins})
+        assert response.status_code == 200
+        return response.json()
+
+
+async def answer(cin):
+    await asyncio.sleep(0.01)
+    return payload(RECORD | {"CIN": cin})
+
+
+def test_bulk_limits_concurrent_requests(tmp_path, monkeypatch):
+    app = BulkHarness(tmp_path, monkeypatch, answer)
+    assert app.check(bulk_cins(20))["summary"]["found"] == 20
+    assert app.peak == 3
+
+
+def test_one_stuck_lookup_does_not_hold_up_the_rest(tmp_path, monkeypatch):
+    cins = bulk_cins(12)
+
+    async def one_hangs(cin):
+        if cin == cins[0]:
+            await asyncio.sleep(60)
+        return await answer(cin)
+
+    app = BulkHarness(tmp_path, monkeypatch, one_hangs, timeout=1.0)
+    started = time.monotonic()
+    body = app.check(cins)
+    assert time.monotonic() - started < 3
+    assert body["results"][0]["verdict"] == "LOOKUP_UNAVAILABLE"
+    assert body["summary"]["found"] == 11
+
+
+def test_dead_source_ends_at_the_batch_timeout_and_cached_rows_survive(
+    tmp_path, monkeypatch
+):
+    cins = bulk_cins(30)
+    healthy = True
+
+    async def upstream(cin):
+        if not healthy:
+            await asyncio.sleep(60)
+        return await answer(cin)
+
+    app = BulkHarness(tmp_path, monkeypatch, upstream, timeout=0.5)
+    app.check(cins[-2:-1])  # will be expired
+    app.now += timedelta(hours=25)
+    app.check(cins[-1:])  # will still be fresh
+    healthy = False
+    started = time.monotonic()
+    body = app.check(cins)
+    assert time.monotonic() - started < 3
+    assert body["summary"]["found"] == 2
+    assert body["summary"]["lookup_unavailable"] == 28
+    assert body["results"][-2]["source_freshness"]["stale"] is True
+    assert body["results"][-1]["source_freshness"]["stale"] is False
+
+
+def test_rate_limit_stops_further_requests_in_the_batch(tmp_path, monkeypatch):
+    async def limited(cin):
+        return httpx.Response(429)
+
+    app = BulkHarness(tmp_path, monkeypatch, limited)
+    assert app.check(bulk_cins(50))["summary"]["lookup_unavailable"] == 50
+    first = len(app.requested)
+    assert first <= 3
+    app.check(bulk_cins(50))
+    assert len(app.requested) > first, "the next batch tries again"
 
 
 def test_api_key_is_never_logged_or_returned(app, caplog):

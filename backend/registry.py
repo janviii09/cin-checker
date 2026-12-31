@@ -7,7 +7,7 @@ import math
 import os
 import sqlite3
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -29,14 +29,36 @@ DEFAULT_CACHE_PATH = "cin_cache.db"
 ATTEMPT_TIMEOUT_SECONDS = 4.0
 RETRY_DELAYS_SECONDS = (0.5, 1.0)  # so at most three attempts
 TOTAL_TIMEOUT_SECONDS = 10.0
+BATCH_CONCURRENCY = 5
+BATCH_TIMEOUT_SECONDS = 30.0
 
 
 class RegistryUnavailable(Exception):
     """The source could not answer, so nothing is known about the CIN."""
 
 
+class RateLimited(RegistryUnavailable):
+    pass
+
+
+class Batch:
+    """Limits shared by all lookups of one bulk request. Create it in a coroutine.
+
+    They apply only to calls to the source, so cached rows never wait for slow ones.
+    """
+
+    def __init__(
+        self,
+        concurrency: int = BATCH_CONCURRENCY,
+        timeout: float = BATCH_TIMEOUT_SECONDS,
+    ):
+        self.slots = asyncio.Semaphore(concurrency)
+        self.ends_at = asyncio.get_running_loop().time() + timeout
+        self.rate_limited = False
+
+
 class Registry(Protocol):
-    async def lookup(self, cin: str) -> RegistryResult:
+    async def lookup(self, cin: str, batch: Batch | None = None) -> RegistryResult:
         """Look up a canonical, well-formed CIN, or raise RegistryUnavailable."""
         ...
 
@@ -44,7 +66,7 @@ class Registry(Protocol):
 class UnconfiguredRegistry:
     """Used when the API key or resource ID is not set."""
 
-    async def lookup(self, cin: str) -> RegistryResult:
+    async def lookup(self, cin: str, batch: Batch | None = None) -> RegistryResult:
         raise RegistryUnavailable("DATAGOV_API_KEY or DATAGOV_RESOURCE_ID is not set")
 
 
@@ -192,12 +214,12 @@ class DataGovRegistry:
         self._total_timeout = total_timeout
         self._now = now
 
-    async def lookup(self, cin: str) -> RegistryResult:
+    async def lookup(self, cin: str, batch: Batch | None = None) -> RegistryResult:
         cached = await asyncio.to_thread(self._cache.get, cin)
         if cached and self._now() - cached.fetched_at < self._ttl:
             return cached.to_result(stale=False)
         try:
-            entry = await self._fetch(cin)
+            entry = await self._fetch(cin, batch)
         except RegistryUnavailable as exc:
             if cached is None:
                 raise
@@ -206,10 +228,21 @@ class DataGovRegistry:
         await asyncio.to_thread(self._cache.put, cin, entry)
         return entry.to_result(stale=False)
 
-    async def _fetch(self, cin: str) -> CacheEntry:
+    async def _fetch(self, cin: str, batch: Batch | None) -> CacheEntry:
         try:
-            async with asyncio.timeout(self._total_timeout):
+            # The lookup's own timeout starts only once it has a slot.
+            async with (
+                asyncio.timeout_at(batch.ends_at if batch else None),
+                batch.slots if batch else nullcontext(),
+                asyncio.timeout(self._total_timeout),
+            ):
+                if batch and batch.rate_limited:
+                    raise RegistryUnavailable("rate limited earlier in this batch")
                 response = await self._request(cin)
+        except RateLimited:
+            if batch:
+                batch.rate_limited = True
+            raise
         except TimeoutError:
             raise RegistryUnavailable("data.gov.in took too long") from None
         try:
@@ -244,9 +277,11 @@ class DataGovRegistry:
                 else:
                     if response.status_code == 200:
                         return response
+                    # Retrying a 429 would only use up more of the quota.
+                    if response.status_code == 429:
+                        raise RateLimited("data.gov.in rate limit reached (HTTP 429)")
                     problem = f"HTTP {response.status_code}"
-                    # Retrying cannot fix a bad key, and after a 429 it would
-                    # only use up more of the quota.
+                    # Retrying cannot fix a bad key or a bad request.
                     if response.status_code < 500:
                         break
                 if delay is not None:
