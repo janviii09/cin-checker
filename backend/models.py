@@ -10,8 +10,8 @@ BULK_LIMIT = 100
 
 CAVEAT = (
     "A correctly formed CIN does not prove that a company is genuine. A CIN "
-    "missing from the registry snapshot is not evidence of fraud, because the "
-    "snapshot can be out of date."
+    "missing from the registry snapshot does not mean that the company does not "
+    "exist or is fraudulent, because the snapshot can be out of date."
 )
 
 
