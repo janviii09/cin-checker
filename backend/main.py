@@ -9,12 +9,14 @@ import os
 import re
 from collections import Counter
 from datetime import date, datetime, timezone
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -40,6 +42,8 @@ from .validator import canonicalize, validate_cin
 logger = logging.getLogger(__name__)
 
 REQUEST_ID_HEADER = "X-Request-ID"
+# Exists only after "npm run build". In development, Vite serves the frontend.
+FRONTEND_BUILD = Path(__file__).parent.parent / "frontend" / "dist"
 # Client-supplied IDs reach our logs, so only accept short, plain ones.
 _SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
@@ -230,7 +234,9 @@ async def _request_id_middleware(request: Request, call_next):
     return response
 
 
-def create_app(registry: Registry | None = None) -> FastAPI:
+def create_app(
+    registry: Registry | None = None, frontend: Path = FRONTEND_BUILD
+) -> FastAPI:
     registry = registry or registry_from_env()
     app = FastAPI(
         title="CIN checker",
@@ -272,6 +278,15 @@ def create_app(registry: Registry | None = None) -> FastAPI:
     async def check_bulk(body: BulkCheckRequest) -> BulkCheckResponse:
         """Slow or failed lookups become LOOKUP_UNAVAILABLE rows, not errors."""
         return await _check_many(body.cins, registry)
+
+    if frontend.is_dir():
+        files = StaticFiles(directory=frontend, html=True)
+
+        # Last, so that it only gets the paths that the API does not use. A mount
+        # would also take wrong-method requests to the API and hide their 405.
+        @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+        async def serve_frontend(request: Request) -> Response:
+            return await files.get_response(files.get_path(request.scope), request.scope)
 
     return app
 

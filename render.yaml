@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: cin-checker
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /
+    envVars:
+      - key: DATAGOV_API_KEY
+        sync: false # Render asks for it, so it never goes in the repo.
+      - key: DATAGOV_RESOURCE_ID
+        value: 4dbe5667-7b6b-41d7-82af-211562424d9a
+      - key: CACHE_TTL_HOURS
+        value: "24"

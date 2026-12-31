@@ -316,6 +316,26 @@ def test_origins_can_be_configured(monkeypatch):
         assert ("Access-Control-Allow-Origin" in headers) is allowed
 
 
+# Serving the built frontend
+
+
+def test_built_frontend_is_served_next_to_the_api(tmp_path):
+    (tmp_path / "index.html").write_text("<h1>page</h1>")
+    client = TestClient(create_app(FakeRegistry(FOUND), frontend=tmp_path))
+    assert client.get("/").text == "<h1>page</h1>"
+    assert client.get(f"/cin/{VALID}").json()["verdict"] == "FOUND"
+    assert client.post("/cin/bulk", json={"cins": [VALID]}).status_code == 200
+    assert client.get("/docs").status_code == 200
+    assert "GET" in client.delete(f"/cin/{VALID}").headers["Allow"]
+    assert_error(client.get("/nope"), 404, "ROUTE_NOT_FOUND")
+    assert_error(client.get("/..%2f..%2fetc/passwd"), 404, "ROUTE_NOT_FOUND")
+
+
+def test_app_works_without_a_built_frontend(tmp_path):
+    client = TestClient(create_app(FakeRegistry(FOUND), frontend=tmp_path / "none"))
+    assert_error(client.get("/"), 404, "ROUTE_NOT_FOUND")
+
+
 # OpenAPI
 
 

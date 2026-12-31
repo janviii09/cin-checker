@@ -78,7 +78,9 @@ export class CheckError extends Error {
   }
 }
 
-const API_URL = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '')
+// A production build is served by the backend itself, so it uses the same address.
+const DEFAULT_API_URL = import.meta.env.DEV ? 'http://127.0.0.1:8000' : ''
+const API_URL = (import.meta.env.VITE_API_URL ?? DEFAULT_API_URL).replace(/\/$/, '')
 
 // The backend gives up after 10 seconds for one CIN and 30 for a file, so allow a
 // little more than that.
