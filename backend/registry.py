@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 API_URL = "https://api.data.gov.in/resource/"
+# data.gov.in leaves requests from the default agents of Python libraries unanswered
+# until they time out, so say who we are.
+USER_AGENT = "cin-checker/0.1 (+https://github.com/janviii09/cin-checker)"
 DEFAULT_TTL_HOURS = "24"
 DEFAULT_CACHE_PATH = "cin_cache.db"
 ATTEMPT_TIMEOUT_SECONDS = 4.0
@@ -280,7 +283,9 @@ class DataGovRegistry:
             "filters[CIN]": cin,
         }
         async with httpx.AsyncClient(
-            transport=self._transport, timeout=ATTEMPT_TIMEOUT_SECONDS
+            transport=self._transport,
+            timeout=ATTEMPT_TIMEOUT_SECONDS,
+            headers={"User-Agent": USER_AGENT},
         ) as client:
             for delay in (*self._retry_delays, None):
                 self._count_call()
@@ -301,6 +306,7 @@ class DataGovRegistry:
                     if response.status_code < 500:
                         break
                 if delay is not None:
+                    logger.warning("data.gov.in: %s, trying again", problem)
                     await asyncio.sleep(delay)
         raise RegistryUnavailable(f"data.gov.in request failed: {problem}")
 

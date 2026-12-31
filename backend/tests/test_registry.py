@@ -130,6 +130,20 @@ def test_request_filters_by_canonical_cin(app):
     }
 
 
+def test_request_does_not_use_the_library_default_agent(app):
+    # data.gov.in never answers "python-httpx/...".
+    app.check()
+    (request,) = app.upstream.requests
+    assert request.headers["User-Agent"].startswith("cin-checker/")
+
+
+def test_each_failed_attempt_is_logged_with_its_reason(app, caplog):
+    app.replies(httpx.ReadTimeout("slow"), httpx.Response(502), payload(RECORD))
+    assert app.check()["verdict"] == "FOUND"
+    assert "ReadTimeout, trying again" in caplog.text
+    assert "HTTP 502, trying again" in caplog.text
+
+
 def test_missing_or_bad_values_become_null(app):
     app.replies(
         payload(
